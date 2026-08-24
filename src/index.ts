@@ -39,7 +39,6 @@ class SeaTalkClient {
   /** Get a valid access token, refreshing if needed */
   private async getToken(): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
-    // Refresh if token expires within 10 minutes
     if (this.token && this.tokenExpiry - now > 600) {
       return this.token;
     }
@@ -94,8 +93,6 @@ class SeaTalkClient {
     return data;
   }
 
-  // ── Messaging ──
-
   async sendDM(employeeCode: string, content: string, format: number = 1): Promise<any> {
     return this.call("POST", "/messaging/v2/single_chat", {
       employee_code: employeeCode,
@@ -109,8 +106,6 @@ class SeaTalkClient {
       message: { tag: "text", text: { format, content } },
     });
   }
-
-  // ── Groups ──
 
   async listGroups(pageSize: number = 50, cursor?: string): Promise<any> {
     let path = `/messaging/v2/group_chat/joined?page_size=${pageSize}`;
@@ -128,13 +123,9 @@ class SeaTalkClient {
     return this.call("GET", path);
   }
 
-  // ── Contacts ──
-
   async findEmployeeByEmail(emails: string[]): Promise<any> {
     return this.call("POST", "/contacts/v2/get_employee_code_with_email", { emails });
   }
-
-  // ── Messages ──
 
   async getMessageById(messageId: string): Promise<any> {
     return this.call("GET", `/messaging/v2/get_message_by_message_id?message_id=${encodeURIComponent(messageId)}`);
@@ -159,7 +150,6 @@ function createMcpServer(): McpServer {
     version: "1.0.0",
   });
 
-  // ── Tool: Send Direct Message ──
   server.tool(
     "send_direct_message",
     "Send a text message to a SeaTalk user via the bot (DM). The user must have subscribed to the bot first.",
@@ -181,7 +171,6 @@ function createMcpServer(): McpServer {
     }
   );
 
-  // ── Tool: Send Group Message ──
   server.tool(
     "send_group_message",
     "Send a text message to a SeaTalk group chat. The bot must be a member of the group.",
@@ -203,7 +192,6 @@ function createMcpServer(): McpServer {
     }
   );
 
-  // ── Tool: List Groups ──
   server.tool(
     "list_groups",
     "List all group chats the SeaTalk bot has joined.",
@@ -224,7 +212,6 @@ function createMcpServer(): McpServer {
     }
   );
 
-  // ── Tool: Get Group Info ──
   server.tool(
     "get_group_info",
     "Get detailed information about a specific SeaTalk group chat.",
@@ -244,7 +231,6 @@ function createMcpServer(): McpServer {
     }
   );
 
-  // ── Tool: Get Group Chat History ──
   server.tool(
     "get_group_history",
     "Get recent message history from a SeaTalk group chat (up to 7 days).",
@@ -266,7 +252,6 @@ function createMcpServer(): McpServer {
     }
   );
 
-  // ── Tool: Find Employee by Email ──
   server.tool(
     "find_employee_by_email",
     "Look up SeaTalk employee codes using their email addresses. Returns employee codes that can be used with other tools.",
@@ -286,7 +271,6 @@ function createMcpServer(): McpServer {
     }
   );
 
-  // ── Tool: Get Message by ID ──
   server.tool(
     "get_message",
     "Retrieve a specific SeaTalk message by its message ID.",
@@ -306,7 +290,6 @@ function createMcpServer(): McpServer {
     }
   );
 
-  // ── Tool: Get Thread Messages ──
   server.tool(
     "get_thread_messages",
     "Get messages from a specific thread in a SeaTalk group chat.",
@@ -342,7 +325,7 @@ app.use(express.json());
 // Store active transports by session ID
 const transports = new Map<string, StreamableHTTPServerTransport>();
 
-// Health check endpoint
+// Health check endpoints
 app.get("/", (_req: Request, res: Response) => {
   res.json({
     name: "seatalk-mcp-server",
@@ -350,56 +333,58 @@ app.get("/", (_req: Request, res: Response) => {
     status: "running",
     transport: "streamable-http",
     endpoint: "/mcp",
-    tools: [
-      "send_direct_message",
-      "send_group_message",
-      "list_groups",
-      "get_group_info",
-      "get_group_history",
-      "find_employee_by_email",
-      "get_message",
-      "get_thread_messages",
-    ],
   });
+});
+
+app.get("/health", (_req: Request, res: Response) => {
+  res.json({ status: "ok", server: "seatalk-mcp-server" });
 });
 
 // POST /mcp — handle JSON-RPC requests (including initialization)
 app.post("/mcp", async (req: Request, res: Response) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
-  let transport: StreamableHTTPServerTransport;
-
-  if (sessionId && transports.has(sessionId)) {
-    // Existing session
-    transport = transports.get(sessionId)!;
-  } else if (!sessionId) {
-    // New session — create transport and connect to a fresh MCP server
-    transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-    });
-
-    transport.onclose = () => {
-      const sid = transport.sessionId;
-      if (sid) {
-        console.log(`[MCP] Session closed: ${sid}`);
-        transports.delete(sid);
-      }
-    };
-
-    const mcpServer = createMcpServer();
-    await mcpServer.connect(transport);
-
-    if (transport.sessionId) {
-      transports.set(transport.sessionId, transport);
-      console.log(`[MCP] New session: ${transport.sessionId}`);
+  // Existing session — look up and delegate
+  if (sessionId) {
+    const transport = transports.get(sessionId);
+    if (transport) {
+      await transport.handleRequest(req, res, req.body);
+      return;
     }
-  } else {
-    // Session ID provided but not found
-    res.status(404).json({ jsonrpc: "2.0", error: { code: -32000, message: "Session not found" }, id: null });
+    // Session expired or unknown
+    res.status(404).json({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Session not found. Re-initialize." },
+      id: null,
+    });
     return;
   }
 
+  // No session ID — this must be an initialization request.
+  // Create a new transport + MCP server for this session.
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: () => randomUUID(),
+  });
+
+  transport.onclose = () => {
+    const sid = transport.sessionId;
+    if (sid) {
+      console.log(`[MCP] Session closed: ${sid}`);
+      transports.delete(sid);
+    }
+  };
+
+  const mcpServer = createMcpServer();
+  await mcpServer.connect(transport);
+
+  // handleRequest processes the initialize message and generates the session ID
   await transport.handleRequest(req, res, req.body);
+
+  // AFTER handleRequest: the session ID is now set — store for future requests
+  if (transport.sessionId) {
+    transports.set(transport.sessionId, transport);
+    console.log(`[MCP] New session created: ${transport.sessionId}`);
+  }
 });
 
 // GET /mcp — SSE stream for server-initiated notifications
@@ -436,17 +421,8 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log("========================================");
   console.log(`  Port:      ${PORT}`);
   console.log(`  Transport: Streamable HTTP`);
-  console.log(`  Endpoint:  http://0.0.0.0:${PORT}/mcp`);
-  console.log("");
-  console.log("  8 tools available:");
-  console.log("  - send_direct_message");
-  console.log("  - send_group_message");
-  console.log("  - list_groups");
-  console.log("  - get_group_info");
-  console.log("  - get_group_history");
-  console.log("  - find_employee_by_email");
-  console.log("  - get_message");
-  console.log("  - get_thread_messages");
+  console.log(`  Endpoint:  /mcp`);
+  console.log(`  Health:    /health`);
   console.log("========================================");
   console.log("");
 });
